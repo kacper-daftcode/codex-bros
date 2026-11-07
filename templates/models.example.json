@@ -1,0 +1,27 @@
+{
+  "models": [
+    {
+      "slug": "kimi-k3.1",
+      "display_name": "Kimi K3.1 (example alias)",
+      "description": "Example only. Verify capabilities and context limits against the actual deployment.",
+      "base_instructions": "You are a careful coding assistant.",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {"effort": "low", "description": "Low reasoning effort"},
+        {"effort": "medium", "description": "Medium reasoning effort"},
+        {"effort": "high", "description": "High reasoning effort"}
+      ],
+      "shell_type": "unified_exec",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "upgrade": null,
+      "support_verbosity": false,
+      "truncation_policy": {"mode": "tokens", "limit": 10000},
+      "experimental_supported_tools": [],
+      "input_modalities": ["text", "image"],
+      "context_window": 262144,
+      "max_context_window": 262144
+    }
+  ]
+}

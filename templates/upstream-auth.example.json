@@ -1,0 +1,10 @@
+{
+  "command": "/usr/bin/security",
+  "args": [
+    "find-generic-password",
+    "-s",
+    "codex-example-router",
+    "-w"
+  ],
+  "timeout_ms": 30000
+}

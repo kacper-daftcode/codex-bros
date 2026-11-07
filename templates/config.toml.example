@@ -1,0 +1,9 @@
+model = "kimi-k3.1"
+model_provider = "gpuheater"
+model_catalog_json = "/absolute/path/to/models.json"
+
+[model_providers.gpuheater]
+name = "My inference gateway"
+base_url = "http://127.0.0.1:18100/v1"
+wire_api = "responses"
+requires_openai_auth = true

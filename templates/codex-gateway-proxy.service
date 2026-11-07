@@ -1,0 +1,13 @@
+[Unit]
+Description=Codex dual-auth gateway proxy
+
+[Service]
+Type=simple
+Environment=GATEWAY_UPSTREAM_ORIGIN=https://router.example.com
+Environment=GATEWAY_AUTH_CONFIG=%h/.codex/gateway-upstream-auth.json
+ExecStart=/usr/bin/python3 %h/.codex/gateway_proxy.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.venv/
+dist/
+local-backups/
+gateway-settings.json
+gateway-settings.env

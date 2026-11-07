@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.codex-gateway-proxy</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/python3</string>
+    <string>/absolute/path/to/gateway_proxy.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GATEWAY_UPSTREAM_ORIGIN</key>
+    <string>https://router.example.com</string>
+    <key>GATEWAY_AUTH_CONFIG</key>
+    <string>/absolute/path/to/gateway-upstream-auth.json</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+</dict>
+</plist>
