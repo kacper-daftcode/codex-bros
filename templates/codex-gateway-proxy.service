@@ -31,6 +31,7 @@ Environment=GATEWAY_CLIENT_TIMEOUT=120
 Environment=GATEWAY_MAX_BODY_BYTES=268435456
 Environment=GATEWAY_AUTH_TTL_SECONDS=300
 Environment=GATEWAY_DEVELOPER_TO_SYSTEM=1
+Environment=GATEWAY_STRIP_HOSTED_TOOLS=1
 Environment=GATEWAY_ACCESS_LOG=1
 # Optional: require X-Gateway-Client-Key (mode-0600 file, one line).
 #Environment=GATEWAY_CLIENT_KEY_FILE=%h/.codex/gateway-client.key

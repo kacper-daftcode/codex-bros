@@ -309,6 +309,7 @@ class Settings:
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     client_key: str = None
     developer_to_system: bool = True
+    strip_hosted_tools: bool = True
     access_log: bool = True
 
 
@@ -335,6 +336,7 @@ def load_settings(environ=None):
         max_body_bytes=env_number(environ, "GATEWAY_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES, int, 1),
         client_key=load_client_key(key_file) if key_file else None,
         developer_to_system=env_flag(environ, "GATEWAY_DEVELOPER_TO_SYSTEM", True),
+        strip_hosted_tools=env_flag(environ, "GATEWAY_STRIP_HOSTED_TOOLS", True),
         access_log=env_flag(environ, "GATEWAY_ACCESS_LOG", True),
     )
 
@@ -397,17 +399,46 @@ def response_headers(headers):
     return kept
 
 
-def role_compatible_body(body):
-    """Rewrite top-level developer input items to system; return body unchanged otherwise."""
+# OpenAI-hosted tools (executed by OpenAI, not by the client). A custom model
+# behind the gateway can never run them, and some backends reject the whole
+# request when they see an unknown tool type (e.g. "web_search").
+HOSTED_TOOL_TYPES = {
+    "file_search",
+    "code_interpreter",
+    "image_generation",
+    "computer_use",
+    "computer_use_preview",
+    "mcp",
+}
+
+
+def is_hosted_tool(tool):
+    if not isinstance(tool, dict):
+        return False
+    kind = tool.get("type")
+    return isinstance(kind, str) and (kind.startswith("web_search") or kind in HOSTED_TOOL_TYPES)
+
+
+def role_compatible_body(body, developer_to_system=True, strip_hosted_tools=False):
+    """Rewrite top-level developer input items to system and/or drop OpenAI-hosted
+    tools; return the original bytes when nothing changes."""
     try:
         request = json.loads(body)
-        if not isinstance(request, dict) or not isinstance(request.get("input"), list):
+        if not isinstance(request, dict):
             return body
         changed = False
-        for item in request["input"]:
-            if isinstance(item, dict) and item.get("role") == "developer":
-                item["role"] = "system"
+        if developer_to_system and isinstance(request.get("input"), list):
+            for item in request["input"]:
+                if isinstance(item, dict) and item.get("role") == "developer":
+                    item["role"] = "system"
+                    changed = True
+        if strip_hosted_tools and isinstance(request.get("tools"), list):
+            kept = [tool for tool in request["tools"] if not is_hosted_tool(tool)]
+            if len(kept) != len(request["tools"]):
+                request["tools"] = kept
                 changed = True
+                if is_hosted_tool(request.get("tool_choice")):
+                    request["tool_choice"] = "auto"
         if not changed:
             return body
         try:
@@ -581,11 +612,11 @@ class Proxy(BaseHTTPRequestHandler):
         settings = self.server.settings
         encodings = self.headers.get_all("Content-Encoding") or []
         if (
-            settings.developer_to_system
+            (settings.developer_to_system or settings.strip_hosted_tools)
             and route in REWRITE_ROUTES
             and all(value.strip().lower() in {"", "identity"} for value in encodings)
         ):
-            body = role_compatible_body(body)
+            body = role_compatible_body(body, settings.developer_to_system, settings.strip_hosted_tools)
         payload = body if self.command == "POST" else None
         try:
             authorization = settings.credentials.get()

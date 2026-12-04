@@ -39,6 +39,8 @@
     <string>300</string>
     <key>GATEWAY_DEVELOPER_TO_SYSTEM</key>
     <string>1</string>
+    <key>GATEWAY_STRIP_HOSTED_TOOLS</key>
+    <string>1</string>
     <key>GATEWAY_ACCESS_LOG</key>
     <string>1</string>
     <!-- Optional client key (mode-0600 file, one line). Uncomment to require
