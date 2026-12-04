@@ -23,6 +23,17 @@ Point an agent at [AGENT_SETUP.md](AGENT_SETUP.md). It contains the complete des
 
 Use [gateway-settings.env.example](gateway-settings.env.example) to collect those values without putting a token in the repository.
 
+## One-command Linux dev host (`devhost`)
+
+[devhost/](devhost/README.md) turns a fresh Linux host into a full agent box from the laptop:
+
+```bash
+devhost/devhost setup user@devhost   # agents, gateway proxy, catalog, Codex/OpenCode/T3 config
+devhost/devhost login user@devhost   # Claude, Codex and Antigravity sign-ins (browser on the laptop)
+```
+
+It installs Claude Code, Codex, OpenCode, Antigravity and the T3 runtime, and runs this repository's proxy as a systemd user service. The router key is pushed over ssh stdin. Each login is fresh or a dedicated token: copying a login would let the laptop and the host log each other out. [devhost/README.md](devhost/README.md) explains which logins can be shared and why.
+
 ## Architecture
 
 ```text

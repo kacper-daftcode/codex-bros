@@ -1,0 +1,31 @@
+{
+  "//": "Rendered by devhost_merge.py opencode. @@TOKENS@@ are filled from the devhost config and the models spec; provider.@@PROVIDER_ID@@.models.@@MODEL@@ is the prototype for every spec model (limit, modalities, reasoning, interleaved and variants are added from the spec). Keys starting with // are dropped.",
+  "$schema": "https://opencode.ai/config.json",
+  "model": "@@PROVIDER_ID@@/@@DEFAULT_MODEL@@",
+  "disabled_providers": ["opencode"],
+  "provider": {
+    "@@PROVIDER_ID@@": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "@@PROVIDER_NAME@@",
+      "options": {
+        "baseURL": "@@BASE_URL@@",
+        "apiKey": "{file:@@KEY_FILE@@}",
+        "timeout": false,
+        "chunkTimeout": 600000
+      },
+      "whitelist": "@@WHITELIST@@",
+      "models": {
+        "@@MODEL@@": {
+          "name": "@@MODEL_NAME@@",
+          "tool_call": true,
+          "temperature": true
+        }
+      }
+    }
+  },
+  "agent": {
+    "title": {
+      "disable": true
+    }
+  }
+}
