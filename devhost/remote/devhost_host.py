@@ -355,10 +355,15 @@ def antigravity_profile(instance_id="antigravity", userdata=None):
     return userdata / "providers" / "antigravity" / key
 
 
+# File-based token store names used by agy's ACP login (1.5.x writes
+# antigravity-oauth-token; acp_token.json is kept for older builds).
+AGY_TOKEN_FILES = ("antigravity-oauth-token", "acp_token.json")
+
+
 def agy_t3_logged_in(instance_id="antigravity"):
     # By name only: the token file is never opened.
-    token = antigravity_profile(instance_id) / "antigravity-acp" / "acp_token.json"
-    return "yes" if token.is_file() else "no"
+    app_data = antigravity_profile(instance_id) / "antigravity-acp"
+    return "yes" if any((app_data / name).is_file() for name in AGY_TOKEN_FILES) else "no"
 
 
 def agy_cli_logged_in():

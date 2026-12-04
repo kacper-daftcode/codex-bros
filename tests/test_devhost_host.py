@@ -157,6 +157,17 @@ class StatusHelperTests(unittest.TestCase):
         )
         self.assertEqual(profile.name, hashlib.sha256(b"antigravity").hexdigest())
 
+    def test_agy_t3_logged_in_detects_current_and_legacy_token_files(self):
+        for name in ("antigravity-oauth-token", "acp_token.json"):
+            with tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(devhost_host, "T3_USERDATA", Path(directory)):
+                app_data = devhost_host.antigravity_profile("antigravity") / "antigravity-acp"
+                app_data.mkdir(parents=True)
+                (app_data / "settings.json").write_text("{}")
+                self.assertEqual(devhost_host.agy_t3_logged_in("antigravity"), "no")
+                (app_data / name).write_text("x")
+                self.assertEqual(devhost_host.agy_t3_logged_in("antigravity"), "yes", name)
+
     def test_unit_port(self):
         text = "[Service]\nEnvironment=GATEWAY_PROXY_PORT=18100\nEnvironment=GATEWAY_PROXY_PORT=18200\n"
         self.assertEqual(devhost_host.unit_port(text), 18200)
