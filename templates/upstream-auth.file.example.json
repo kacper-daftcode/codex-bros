@@ -1,0 +1,7 @@
+{
+  "command": "/bin/cat",
+  "args": [
+    "/absolute/path/to/token-file"
+  ],
+  "timeout_ms": 5000
+}
