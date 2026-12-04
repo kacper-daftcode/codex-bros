@@ -364,6 +364,39 @@ class RewriteTests(unittest.TestCase):
         converted = gateway_proxy.role_compatible_body(body)
         self.assertEqual(json.loads(converted)["input"][0], {"role": "system", "content": "\ud800"})
 
+    def test_hosted_tools_are_stripped_and_function_tools_kept(self):
+        payload = {
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "name": "shell", "parameters": {}},
+                {"type": "web_search", "external_web_access": False},
+                {"type": "web_search_preview"},
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "namespace", "name": "ns"},
+                {"type": "image_generation"},
+                {"type": "mcp", "server_label": "x"},
+            ],
+            "tool_choice": {"type": "web_search"},
+        }
+        converted = json.loads(gateway_proxy.role_compatible_body(json.dumps(payload).encode(), True, True))
+        self.assertEqual([tool["type"] for tool in converted["tools"]], ["function", "custom", "namespace"])
+        self.assertEqual(converted["tool_choice"], "auto")
+        self.assertEqual(converted["input"], payload["input"])
+
+    def test_hosted_tool_stripping_is_opt_in_per_call_and_unchanged_bodies_are_identical(self):
+        with_hosted = json.dumps({"tools": [{"type": "web_search"}]}).encode()
+        self.assertIs(gateway_proxy.role_compatible_body(with_hosted), with_hosted)
+        only_functions = json.dumps({"tools": [{"type": "function", "name": "f"}], "tool_choice": "auto"}).encode()
+        self.assertIs(gateway_proxy.role_compatible_body(only_functions, True, True), only_functions)
+        for body in (b'{"tools": "web_search"}', b'{"tools": [1, null, "web_search"]}', b"[1]"):
+            with self.subTest(body=body):
+                self.assertIs(gateway_proxy.role_compatible_body(body, False, True), body)
+
+    def test_strip_hosted_tools_setting_defaults_on_and_can_be_disabled(self):
+        base = {"GATEWAY_UPSTREAM_ORIGIN": "https://router.example.com", "GATEWAY_AUTH_CONFIG": "/nonexistent"}
+        self.assertTrue(gateway_proxy.load_settings(dict(base)).strip_hosted_tools)
+        self.assertFalse(gateway_proxy.load_settings({**base, "GATEWAY_STRIP_HOSTED_TOOLS": "0"}).strip_hosted_tools)
+
 
 class BodyTests(unittest.TestCase):
     def read(self, headers, data, limit=1000):

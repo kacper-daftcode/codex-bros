@@ -23,6 +23,17 @@ Point an agent at [AGENT_SETUP.md](AGENT_SETUP.md). It contains the complete des
 
 Use [gateway-settings.env.example](gateway-settings.env.example) to collect those values without putting a token in the repository.
 
+## One-command Linux dev host (`devhost`)
+
+[devhost/](devhost/README.md) turns a fresh Linux host into a full agent box from the laptop:
+
+```bash
+devhost/devhost setup user@devhost   # agents, gateway proxy, catalog, Codex/OpenCode/T3 config
+devhost/devhost login user@devhost   # Claude, Codex and Antigravity sign-ins (browser on the laptop)
+```
+
+It installs Claude Code, Codex, OpenCode, Antigravity and the T3 runtime, and runs this repository's proxy as a systemd user service. The router key is pushed over ssh stdin. Each login is fresh or a dedicated token: copying a login would let the laptop and the host log each other out. [devhost/README.md](devhost/README.md) explains which logins can be shared and why.
+
 ## Architecture
 
 ```text
@@ -180,6 +191,7 @@ For an always-on CPU host and SSH projects, follow [docs/remote-cpu-pod.md](docs
 | `GATEWAY_AUTH_TTL_SECONDS` | `300` | How long the helper's credential is cached. |
 | `GATEWAY_CLIENT_KEY_FILE` | unset | Regular file, not readable by group or others (mode `0600`), holding exactly one line of at least 16 printable ASCII characters without spaces; otherwise the proxy exits at startup. When set, every request must send it as `X-Gateway-Client-Key` or gets `401`. |
 | `GATEWAY_DEVELOPER_TO_SYSTEM` | `1` | Rewrite top-level `developer` input roles to `system` on the Responses routes. `0` forwards bodies unchanged. |
+| `GATEWAY_STRIP_HOSTED_TOOLS` | `1` | Drop OpenAI-hosted tools (`web_search*`, `file_search`, `code_interpreter`, `image_generation`, `computer_use*`, `mcp`) from Responses requests. A custom backend cannot run them, and some reject the whole request on an unknown tool type. `0` keeps them. |
 | `GATEWAY_ACCESS_LOG` | `1` | One stderr line per request. `0` disables it. |
 
 Create the client key without it passing through your shell history:

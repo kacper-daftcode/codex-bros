@@ -1,0 +1,912 @@
+#!/bin/bash
+# devhost: turn a fresh Linux dev host into an agent box (Claude Code, Codex,
+# OpenCode, Antigravity, T3 runtime, codex-bros gateway proxy) with one command
+# from the laptop, then do every sign-in with one more command.
+#
+#   devhost setup  <ssh-target>   install and configure everything on the host
+#   devhost login  <ssh-target>   Claude, Codex and Antigravity sign-ins
+#   devhost status <ssh-target>   non-interactive status table
+#
+# Runs with macOS /bin/bash 3.2 (no associative arrays, no mapfile).
+# Secrets (router key, Claude token) only travel over ssh stdin, never argv;
+# temp files are 0600 and removed; nothing here prints them.
+
+set -u
+set -o pipefail
+umask 077
+
+# --- Locations ---------------------------------------------------------------------------
+
+resolve_self() {
+  local source=$0 directory
+  while [ -L "$source" ]; do
+    directory=$(cd -P "$(dirname "$source")" && pwd)
+    source=$(readlink "$source")
+    case "$source" in /*) ;; *) source="$directory/$source" ;; esac
+  done
+  cd -P "$(dirname "$source")" && pwd
+}
+DEVHOST_DIR=$(resolve_self)
+REPO_ROOT=$(cd "$DEVHOST_DIR/.." && pwd)
+REMOTE_DIR="$DEVHOST_DIR/remote"
+HOST_HELPER="$REMOTE_DIR/devhost_host.py"
+# shellcheck disable=SC2088 # the tilde is expanded by the remote shell
+REMOTE_PAYLOAD='~/.cache/devhost/payload'
+# sha256hex("antigravity"): T3's private Antigravity profile directory for the
+# default instance id (resolveAntigravityInstanceDirectories in T3 0.1.13).
+T3_AGY_DEFAULT_KEY=ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32
+
+# --- Output --------------------------------------------------------------------------------
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+ok() { printf '    ok    %s\n' "$*"; }
+info() { printf '    ..    %s\n' "$*"; }
+warn() { printf '    WARN  %s\n' "$*" >&2; }
+fail() { printf '    FAIL  %s\n' "$*" >&2; }
+die() { printf 'devhost: ERROR: %s\n' "$*" >&2; exit 1; }
+
+# --- Temp files ------------------------------------------------------------------------------
+
+TMP_ROOT=""
+cleanup() {
+  if [ -n "$TMP_ROOT" ] && [ -d "$TMP_ROOT" ]; then rm -rf "$TMP_ROOT"; fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+tmp_root() {
+  if [ -z "$TMP_ROOT" ]; then
+    TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/devhost.XXXXXX") || die "mktemp failed"
+    chmod 700 "$TMP_ROOT"
+  fi
+}
+
+# --- Configuration ---------------------------------------------------------------------------
+
+# ~/.config/devhost/config holds KEY=VALUE lines (shell style). It is parsed,
+# not sourced; only DEVHOST_* keys are read and the environment wins.
+load_config() {
+  local file=${DEVHOST_CONFIG:-$HOME/.config/devhost/config} line key value
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in '' | '#'*) continue ;; esac
+    line=${line#export }
+    case "$line" in *=*) ;; *) warn "config $file: ignoring line without '='"; continue ;; esac
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      DEVHOST_*) ;;
+      *) warn "config $file: ignoring $key (only DEVHOST_* keys)"; continue ;;
+    esac
+    case "$key" in *[!A-Z0-9_]*) warn "config $file: ignoring invalid key"; continue ;; esac
+    case "$value" in
+      \"*\") value=${value#\"}; value=${value%\"} ;;
+      \'*\') value=${value#\'}; value=${value%\'} ;;
+    esac
+    case "$value" in "~/"*) value="$HOME/${value#"~/"}" ;; "~") value=$HOME ;; esac
+    if [ -z "${!key+x}" ]; then
+      printf -v "$key" '%s' "$value"
+    fi
+  done <"$file"
+}
+
+apply_defaults() {
+  DEVHOST_ROUTER_ORIGIN=${DEVHOST_ROUTER_ORIGIN:-}
+  DEVHOST_ROUTER_KEY_FILE=${DEVHOST_ROUTER_KEY_FILE:-$HOME/.config/gpuheater/api-key}
+  DEVHOST_PROVIDER_ID=${DEVHOST_PROVIDER_ID:-gpuheater}
+  DEVHOST_PROVIDER_NAME=${DEVHOST_PROVIDER_NAME:-}
+  DEVHOST_DEFAULT_MODEL=${DEVHOST_DEFAULT_MODEL:-}
+  DEVHOST_PROXY_PORT=${DEVHOST_PROXY_PORT:-18100}
+  DEVHOST_CATALOG_SPEC=${DEVHOST_CATALOG_SPEC:-$HOME/.config/devhost/models.spec.json}
+  DEVHOST_OPENCODE_MODELS=${DEVHOST_OPENCODE_MODELS:-}
+  DEVHOST_CODEX_DEFAULT=${DEVHOST_CODEX_DEFAULT:-}
+  DEVHOST_CLAUDE_KEYCHAIN_SERVICE=${DEVHOST_CLAUDE_KEYCHAIN_SERVICE:-devhost-claude-oauth-token}
+  DEVHOST_T3_AGY_INSTANCE=${DEVHOST_T3_AGY_INSTANCE:-antigravity}
+  DEVHOST_NO_OPEN=${DEVHOST_NO_OPEN:-0}
+}
+
+# --- Helpers -------------------------------------------------------------------------------------
+
+# Quote one word for a POSIX remote shell.
+shq() {
+  local escaped
+  escaped=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+  printf "'%s'" "$escaped"
+}
+
+need_value() {
+  if [ "$#" -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi
+}
+
+check_target() {
+  [ -n "${1:-}" ] || die "missing <ssh-target> (try: devhost --help)"
+  case "$1" in
+    -*) die "the ssh target must not start with '-': $1" ;;
+    *[[:space:]]*) die "the ssh target must not contain whitespace" ;;
+  esac
+}
+
+# ssh without prompts: key auth and a known host key are required.
+SSH_BASE=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30)
+rssh() { ssh "${SSH_BASE[@]}" "$TARGET" "$@"; }
+# A POSIX sh script on the host, whatever the login shell is.
+rsh() { rssh "sh -c $(shq "$1")"; }
+
+check_ssh() {
+  step "ssh $TARGET"
+  if ! rssh true </dev/null; then
+    die "cannot reach $TARGET with ssh BatchMode. Set up key authentication (ssh-copy-id $TARGET) and accept the host key once (ssh $TARGET true), then rerun."
+  fi
+  local system
+  system=$(rssh 'uname -sm' </dev/null 2>/dev/null || true)
+  ok "connected ($system)"
+}
+
+# Run devhost_host.py SUBCOMMAND on the host without relying on the payload.
+HELPER_B64=""
+helper_cmd() {
+  local arg command
+  if [ -z "$HELPER_B64" ]; then
+    [ -f "$HOST_HELPER" ] || die "missing $HOST_HELPER"
+    HELPER_B64=$(base64 <"$HOST_HELPER" | tr -d '\n')
+  fi
+  command="python3 -I -c 'import base64; exec(compile(base64.b64decode(\"$HELPER_B64\"), \"devhost_host.py\", \"exec\"))'"
+  for arg in "$@"; do command="$command $(shq "$arg")"; done
+  printf '%s' "$command"
+}
+helper() { rssh "$(helper_cmd "$@")"; }
+
+open_url() {
+  local url=$1
+  if [ "$DEVHOST_NO_OPEN" = 1 ]; then return 0; fi
+  if command -v open >/dev/null 2>&1; then
+    open "$url" >/dev/null 2>&1 || true
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" >/dev/null 2>&1 || true
+  fi
+}
+
+# Strip terminal escape sequences and carriage returns from stdin.
+strip_ansi() {
+  LC_ALL=C sed -E \
+    -e $'s#\x1b\\][^\x07\x1b]*(\x07|\x1b\\\\)##g' \
+    -e $'s#\x1b\\[[0-?]*[ -/]*[@-~]##g' \
+    -e $'s#\x1b[@-_]##g' \
+    -e $'s#\r##g'
+}
+
+# Read a login's output on stdin; open the first URL matching the ERE prefix
+# (e.g. 'https://auth\.openai\.com/') in the laptop browser, then keep
+# draining so the writer never gets SIGPIPE.
+url_opener() {
+  local pattern=$1 opened=0 line url
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$opened" = 0 ] || continue
+    url=$(printf '%s\n' "$line" | strip_ansi | grep -oE "${pattern}[^[:space:]\"'<>]+" | head -n 1 || true)
+    if [ -n "$url" ]; then
+      opened=1
+      if [ "$DEVHOST_NO_OPEN" = 1 ]; then
+        printf '\r\n[devhost] open the URL above in your browser\r\n' >/dev/tty
+      else
+        printf '\r\n[devhost] opening the sign-in page in your browser\r\n' >/dev/tty
+        open_url "$url"
+      fi
+    fi
+  done
+}
+
+# Interactive ssh with the output mirrored to the terminal and scanned for a
+# sign-in URL. Usage: interactive_login URL_ERE [ssh options...] -- REMOTE_SH_SCRIPT
+interactive_login() {
+  local pattern=$1 status
+  shift
+  local options=()
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do options+=("$1"); shift; done
+  shift
+  ssh -tt "${SSH_BASE[@]}" ${options[@]+"${options[@]}"} "$TARGET" "sh -c $(shq "$1")" | tee /dev/tty | url_opener "$pattern"
+  status=${PIPESTATUS[0]}
+  return "$status"
+}
+
+in_list() {
+  case ",$2," in *",$1,"*) return 0 ;; esac
+  return 1
+}
+
+local_port_busy() {
+  if command -v lsof >/dev/null 2>&1; then
+    [ -n "$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null)" ]
+    return
+  fi
+  ! python3 -I -c 'import socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", int(sys.argv[1])))' "$1" 2>/dev/null
+}
+
+# --- setup ----------------------------------------------------------------------------------------
+
+usage_setup() {
+  cat <<'EOF'
+Usage: devhost setup <ssh-target> [options]
+
+Installs Claude Code, Codex, OpenCode, Antigravity and the T3 runtime on the
+host, starts the codex-bros gateway proxy (systemd user unit), builds the Codex
+model catalog and writes Codex/OpenCode/T3 configuration. Idempotent.
+
+Options:
+  --proxy-port N          loopback port of the proxy (default: DEVHOST_PROXY_PORT or 18100)
+  --codex-default WHICH   ~/.codex default: gpuheater (router models, default) or openai
+  --default-model SLUG    default router model (default: DEVHOST_DEFAULT_MODEL or first in spec)
+  --opencode-models LIST  comma list for the OpenCode whitelist (default: all spec models)
+  --no-daemon             do not bootstrap/restart the Codex app-server daemon
+  --no-t3-runtime         do not preinstall the T3 runtime
+  --upgrade               update tools that are already installed
+  --force-key             push the router key even if the host already has one
+  --dry-run               show what would change on the host; change nothing
+  -h, --help              this help
+EOF
+}
+
+check_origin() {
+  local origin=$1
+  [ -n "$origin" ] || die "DEVHOST_ROUTER_ORIGIN is not set. Put the router origin in ${DEVHOST_CONFIG:-~/.config/devhost/config}, e.g.
+    DEVHOST_ROUTER_ORIGIN=https://router.example.com"
+  case "$origin" in
+    https://?*) ;;
+    *) die "DEVHOST_ROUTER_ORIGIN must start with https://" ;;
+  esac
+  case "$origin" in
+    *[[:space:]%]*) die "DEVHOST_ROUTER_ORIGIN must not contain whitespace or %" ;;
+  esac
+}
+
+check_spec() {
+  local spec=$1
+  [ -f "$spec" ] || die "models spec $spec not found. Copy devhost/models.spec.example.json to ~/.config/devhost/models.spec.json and fill in your router's models (or set DEVHOST_CATALOG_SPEC)."
+  python3 -I -c 'import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+models = data.get("models") if isinstance(data, dict) else None
+if not isinstance(models, list) or not models or not all(isinstance(m, dict) and m.get("slug") for m in models):
+    sys.exit("spec needs a non-empty \"models\" list with a slug in every entry")
+print(",".join(m["slug"] for m in models))' "$spec" || die "models spec $spec is invalid"
+}
+
+check_key_file() {
+  local key_file=$1 mode
+  if [ ! -f "$key_file" ] || [ ! -s "$key_file" ]; then
+    die "router key file $key_file is missing or empty (set DEVHOST_ROUTER_KEY_FILE)"
+  fi
+  mode=$(stat -f '%Lp' "$key_file" 2>/dev/null || stat -c '%a' "$key_file" 2>/dev/null || echo 600)
+  case "$mode" in
+    600 | 400) ;;
+    *) warn "router key file $key_file has mode $mode; run chmod 600 $key_file" ;;
+  esac
+}
+
+local_t3_version() {
+  local t3_bin raw
+  t3_bin=$(command -v t3 2>/dev/null || true)
+  if [ -z "$t3_bin" ] && [ -x "$HOME/.t3/bin/t3" ]; then t3_bin="$HOME/.t3/bin/t3"; fi
+  [ -n "$t3_bin" ] || return 0
+  raw=$("$t3_bin" --version 2>/dev/null </dev/null | head -n 1 || true)
+  printf '%s' "$raw" | sed -n -E 's/^(t3 )?v?([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)[[:space:]]*$/\2/p'
+}
+
+build_payload() {
+  local stage=$1 spec=$2 name
+  mkdir -p "$stage"
+  # cat instead of cp: no macOS extended attributes end up in the tarball.
+  for name in remote-setup.sh devhost_merge.py opencode.template.json devhost_host.py; do
+    [ -f "$REMOTE_DIR/$name" ] || die "missing $REMOTE_DIR/$name"
+    cat "$REMOTE_DIR/$name" >"$stage/$name"
+  done
+  for name in gateway_proxy.py build_catalog.py configure_gateway.py; do
+    [ -f "$REPO_ROOT/src/$name" ] || die "missing $REPO_ROOT/src/$name"
+    cat "$REPO_ROOT/src/$name" >"$stage/$name"
+  done
+  [ -f "$REPO_ROOT/templates/codex-gateway-proxy.service" ] || die "missing templates/codex-gateway-proxy.service"
+  cat "$REPO_ROOT/templates/codex-gateway-proxy.service" >"$stage/codex-gateway-proxy.service"
+  cat "$spec" >"$stage/models.spec.json"
+  chmod 600 "$stage"/*
+  chmod 700 "$stage/remote-setup.sh"
+}
+
+upload_payload() {
+  local stage=$1
+  # shellcheck disable=SC2016 # expanded by the remote shell
+  local unpack='set -e
+umask 077
+mkdir -p "$HOME/.cache/devhost"
+chmod 700 "$HOME/.cache/devhost"
+d="$HOME/.cache/devhost/payload"
+rm -rf "$d"
+mkdir -m 700 "$d"
+tar -xzf - -C "$d" --no-same-owner
+ls "$d" | wc -l'
+  local count
+  count=$(cd "$stage" && COPYFILE_DISABLE=1 tar --format ustar -cf - ./* | gzip -c | rsh "$unpack") \
+    || die "uploading the payload to $TARGET failed"
+  ok "payload ($(printf '%s' "$count" | tr -d '[:space:]') files) in ~/.cache/devhost/payload"
+}
+
+push_key() {
+  local key_file=$1 force=$2 dry_run=$3
+  # shellcheck disable=SC2016 # expanded by the remote shell
+  if [ "$force" = 0 ] && rsh 'test -s "$HOME/.config/gpuheater/api-key"' </dev/null; then
+    ok "router key already on the host (~/.config/gpuheater/api-key; --force-key replaces it)"
+    return 0
+  fi
+  if [ "$dry_run" = 1 ]; then
+    info "[dry-run] would push $key_file to ~/.config/gpuheater/api-key (0600) over ssh stdin"
+    return 0
+  fi
+  # shellcheck disable=SC2016 # expanded by the remote shell
+  rsh 'set -e
+umask 077
+mkdir -p "$HOME/.config/gpuheater"
+chmod 700 "$HOME/.config/gpuheater"
+t=$(mktemp "$HOME/.config/gpuheater/.api-key.XXXXXX")
+trap '\''rm -f "$t"'\'' EXIT
+cat >"$t"
+test -s "$t"
+chmod 600 "$t"
+mv -f "$t" "$HOME/.config/gpuheater/api-key"' <"$key_file" || die "pushing the router key failed"
+  ok "router key pushed to ~/.config/gpuheater/api-key (0600, via ssh stdin)"
+}
+
+cmd_setup() {
+  local proxy_port=$DEVHOST_PROXY_PORT codex_default=$DEVHOST_CODEX_DEFAULT
+  local default_model=$DEVHOST_DEFAULT_MODEL opencode_models=$DEVHOST_OPENCODE_MODELS
+  local no_daemon=0 no_t3=0 upgrade=0 force_key=0 dry_run=0
+  TARGET=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --proxy-port) need_value "$@"; proxy_port=$2; shift ;;
+      --codex-default) need_value "$@"; codex_default=$2; shift ;;
+      --default-model) need_value "$@"; default_model=$2; shift ;;
+      --opencode-models) need_value "$@"; opencode_models=$2; shift ;;
+      --no-daemon) no_daemon=1 ;;
+      --no-t3-runtime) no_t3=1 ;;
+      --upgrade) upgrade=1 ;;
+      --force-key) force_key=1 ;;
+      --dry-run) dry_run=1 ;;
+      -h | --help) usage_setup; exit 0 ;;
+      -*) usage_setup >&2; die "unknown option: $1" ;;
+      *) [ -z "$TARGET" ] || die "unexpected argument: $1"; TARGET=$1 ;;
+    esac
+    shift
+  done
+  check_target "$TARGET"
+  check_origin "$DEVHOST_ROUTER_ORIGIN"
+  case "$proxy_port" in '' | *[!0-9]*) die "--proxy-port must be a number" ;; esac
+  case "$codex_default" in '' | gpuheater | openai | provider | "$DEVHOST_PROVIDER_ID") ;; *) die "--codex-default must be gpuheater or openai" ;; esac
+  case "$DEVHOST_PROVIDER_ID" in '' | *[!A-Za-z0-9_-]*) die "DEVHOST_PROVIDER_ID may contain only letters, digits, _ and -" ;; esac
+
+  step "local checks"
+  local slugs t3_version
+  slugs=$(check_spec "$DEVHOST_CATALOG_SPEC") || exit 1
+  ok "models spec $DEVHOST_CATALOG_SPEC ($slugs)"
+  check_key_file "$DEVHOST_ROUTER_KEY_FILE"
+  ok "router key file $DEVHOST_ROUTER_KEY_FILE (contents not read)"
+  t3_version=""
+  if [ "$no_t3" = 0 ]; then
+    t3_version=$(local_t3_version)
+    if [ -n "$t3_version" ]; then ok "T3 Code on this laptop: $t3_version (host runtime pinned to it)"; else info "no local t3 CLI; the host gets the latest stable T3 runtime"; fi
+  fi
+
+  check_ssh
+
+  step "payload"
+  tmp_root
+  build_payload "$TMP_ROOT/payload" "$DEVHOST_CATALOG_SPEC"
+  upload_payload "$TMP_ROOT/payload"
+  rm -rf "$TMP_ROOT/payload"
+
+  step "router key"
+  push_key "$DEVHOST_ROUTER_KEY_FILE" "$force_key" "$dry_run"
+
+  local command="bash -l $REMOTE_PAYLOAD/remote-setup.sh --origin $(shq "$DEVHOST_ROUTER_ORIGIN")"
+  command="$command --provider-id $(shq "$DEVHOST_PROVIDER_ID") --proxy-port $(shq "$proxy_port")"
+  [ -z "$DEVHOST_PROVIDER_NAME" ] || command="$command --provider-name $(shq "$DEVHOST_PROVIDER_NAME")"
+  [ -z "$default_model" ] || command="$command --default-model $(shq "$default_model")"
+  [ -z "$opencode_models" ] || command="$command --opencode-models $(shq "$opencode_models")"
+  [ -z "$codex_default" ] || command="$command --codex-default $(shq "$codex_default")"
+  [ -z "$t3_version" ] || command="$command --t3-version $(shq "$t3_version")"
+  [ "$no_t3" = 0 ] || command="$command --no-t3-runtime"
+  [ "$no_daemon" = 0 ] || command="$command --no-daemon"
+  [ "$upgrade" = 0 ] || command="$command --upgrade"
+  [ "$dry_run" = 0 ] || command="$command --dry-run"
+  # One ordered stream: without a tty, ssh carries stdout and stderr on separate
+  # channels and notes from the helpers would show up out of order.
+  command="$command 2>&1"
+
+  step "remote setup on $TARGET"
+  local tty_flag=-T status
+  if [ -t 0 ] && [ -t 1 ]; then tty_flag=-t; fi
+  ssh "$tty_flag" "${SSH_BASE[@]}" "$TARGET" "$command"
+  status=$?
+  printf '\n'
+  if [ "$status" = 0 ]; then
+    say "devhost setup $TARGET: done$([ "$dry_run" = 1 ] && printf ' (dry-run: nothing changed)')."
+    say "Next:"
+    say "  devhost login $TARGET     # Claude, Codex and Antigravity sign-ins"
+    say "  T3 Code: Settings -> Environments -> Add environment -> SSH -> $TARGET (once)"
+  else
+    say "devhost setup $TARGET: remote setup exited with status $status (see FAIL/ERROR lines above)." >&2
+  fi
+  return "$status"
+}
+
+# --- login ------------------------------------------------------------------------------------------
+
+usage_login() {
+  cat <<'EOF'
+Usage: devhost login <ssh-target> [options]
+
+Interactive, sequential and idempotent: each sign-in is skipped when the host
+is already signed in.
+  1. Claude Code  a `claude setup-token` token (1 year, inference only) minted
+                  on this laptop and written to the host's ~/.claude/settings.json
+  2. Codex        `codex login` on the host; the OAuth redirect reaches it
+                  through an ssh tunnel (127.0.0.1:1455/1457)
+  3. Antigravity  T3's private Antigravity profile (`agy acp --login`, paste code)
+Then prints `devhost status`.
+
+Options:
+  --only LIST             comma list of claude,codex,agy (default: all)
+  --reuse-claude-token    use one token for all hosts, kept in the macOS Keychain
+                          (service devhost-claude-oauth-token); minted if missing
+  --full-claude-login     full claude.ai login on the host (`claude auth login`,
+                          paste code) instead of a setup-token
+  --agy-cli               also sign in the plain agy CLI profile (~/.gemini)
+  --no-open               print sign-in URLs instead of opening the browser
+  -h, --help              this help
+EOF
+}
+
+# Extract the last sk-ant-oat01 token from a terminal transcript (path on argv);
+# devhost_host.py joins a token the terminal wrapped over several lines.
+extract_claude_token() {
+  python3 -B -I "$HOST_HELPER" extract-token --width "${2:-0}" "$1" 2>/dev/null || true
+}
+
+valid_claude_token() {
+  printf '%s' "$1" | grep -Eq '^sk-ant-oat01-[A-Za-z0-9_-]{20,}$'
+}
+
+# Prints the token on stdout (captured by the caller, never shown).
+paste_claude_token() {
+  local token=""
+  printf 'Paste the token printed by "claude setup-token" (input hidden, empty to skip): ' >/dev/tty
+  IFS= read -rs token </dev/tty || true
+  printf '\n' >/dev/tty
+  printf '%s' "$token" | tr -d '[:space:]'
+}
+
+# Runs `claude setup-token` on the laptop under script(1); prints the token on stdout.
+mint_claude_token() {
+  local claude_bin transcript columns token=""
+  claude_bin=$(command -v claude 2>/dev/null || true)
+  if [ -z "$claude_bin" ] && [ -x "$HOME/.local/bin/claude" ]; then claude_bin="$HOME/.local/bin/claude"; fi
+  if [ -n "$claude_bin" ]; then
+    transcript=$(mktemp "$TMP_ROOT/claude-setup-token.XXXXXX") || return 1
+    chmod 600 "$transcript"
+    {
+      printf '\n    ..    running claude setup-token on this laptop: approve it in the browser.\n'
+      printf '          devhost reads the token from a 0600 temp transcript that is deleted right after.\n\n'
+    } >/dev/tty
+    # script(1) gives claude this terminal's size; a narrow one wraps the token.
+    columns=$(stty size </dev/tty 2>/dev/null | cut -d ' ' -f 2)
+    case "$columns" in '' | *[!0-9]*) columns=0 ;; esac
+    script -q "$transcript" "$claude_bin" setup-token </dev/tty >/dev/tty 2>&1 || true
+    token=$(extract_claude_token "$transcript" "$columns")
+    rm -f "$transcript"
+  else
+    printf '    ..    claude is not installed on this laptop; run "claude setup-token" elsewhere and paste the token.\n' >/dev/tty
+  fi
+  if ! valid_claude_token "$token"; then
+    printf '    ..    could not read the token from the output.\n' >/dev/tty
+    token=$(paste_claude_token)
+  fi
+  valid_claude_token "$token" || return 1
+  printf '%s' "$token"
+}
+
+keychain_read_token() {
+  security find-generic-password -s "$DEVHOST_CLAUDE_KEYCHAIN_SERVICE" -a "$USER" -w 2>/dev/null || true
+}
+
+# `security -i` reads the command from stdin, so the token never shows up in argv.
+keychain_store_token() {
+  printf 'add-generic-password -U -s %s -a %s -l %s -w %s\n' \
+    "$DEVHOST_CLAUDE_KEYCHAIN_SERVICE" "$USER" "$DEVHOST_CLAUDE_KEYCHAIN_SERVICE" "$1" | security -i >/dev/null 2>&1
+}
+
+claude_state() {
+  helper claude-status </dev/null 2>/dev/null | tail -n 1
+}
+
+push_claude_token() {
+  printf '%s\n' "$1" | rssh "$(helper_cmd claude-token)" >/dev/null
+}
+
+# One tiny request on the host with its configured login: "ok" or "failed".
+claude_probe() {
+  helper claude-probe </dev/null 2>/dev/null | tail -n 1
+}
+
+# Push a token and check that the host can use it.
+push_and_probe() {
+  push_claude_token "$1" || { fail "writing the token on the host failed"; return 1; }
+  info "checking the token with one tiny request on the host"
+  [ "$(claude_probe)" = ok ]
+}
+
+login_claude() {
+  local reuse=$1 full=$2 state logged method token="" result
+  step "1. Claude Code"
+  state=$(claude_state)
+  logged=${state%% *}
+  method=${state#* }
+  case "$logged" in
+    missing) fail "claude is not installed on the host (run devhost setup first)"; return 1 ;;
+    error | "") fail "could not run claude auth status on the host"; return 1 ;;
+  esac
+  if [ "$full" = 1 ]; then
+    if [ "$logged" = yes ] && [ "$method" != oauth_token ]; then
+      ok "already signed in (authMethod: $method)"
+      return 0
+    fi
+    if [ "$method" = oauth_token ]; then
+      helper claude-clear-token </dev/null >/dev/null || { fail "could not remove CLAUDE_CODE_OAUTH_TOKEN from ~/.claude/settings.json"; return 1; }
+      info "removed CLAUDE_CODE_OAUTH_TOKEN from the host settings (a full login replaces it; rerun without --full-claude-login to go back)"
+    fi
+    info "running claude auth login --claudeai on the host: sign in in the browser, then paste the code shown there"
+    # shellcheck disable=SC2016 # expanded by the remote shell
+    interactive_login 'https://(claude\.ai|claude\.com|platform\.claude\.com|console\.anthropic\.com)/' -- \
+      'exec "$HOME/.local/bin/claude" auth login --claudeai' || warn "claude auth login exited with an error"
+  else
+    if [ "$logged" = yes ]; then
+      if [ "$method" != oauth_token ]; then
+        ok "already signed in (authMethod: $method)"
+        return 0
+      fi
+      # `claude auth status` only sees that a token is set; a revoked or expired
+      # setup-token still reads as signed in, so ask the API once.
+      info "a setup-token is configured; checking it with one tiny request on the host"
+      if [ "$(claude_probe)" = ok ]; then
+        ok "already signed in (authMethod: oauth_token, the token works)"
+        return 0
+      fi
+      warn "the host's token is rejected (revoked or expired?) or the host cannot reach the API; replacing it"
+    fi
+    local source=minted
+    if [ "$reuse" = 1 ]; then
+      token=$(keychain_read_token)
+      if valid_claude_token "$token"; then
+        source=keychain
+        ok "using the token from the macOS Keychain ($DEVHOST_CLAUDE_KEYCHAIN_SERVICE)"
+      else
+        token=$(mint_claude_token) || { fail "no Claude token"; return 1; }
+        ok "token minted"
+      fi
+    else
+      token=$(mint_claude_token) || { fail "no Claude token"; return 1; }
+      ok "fresh per-host token minted"
+    fi
+    result=failed
+    if push_and_probe "$token"; then
+      result=ok
+    elif [ "$source" = keychain ]; then
+      warn "the host could not use the Keychain token (revoked or expired?); minting a new one"
+      token=$(mint_claude_token) || token=""
+      source=minted
+      if valid_claude_token "$token" && push_and_probe "$token"; then result=ok; fi
+    fi
+    if [ "$result" != ok ]; then
+      warn "the host could not use the token (truncated copy or revoked token?)"
+      token=$(paste_claude_token)
+      source=pasted
+      if valid_claude_token "$token" && push_and_probe "$token"; then result=ok; fi
+    fi
+    if [ "$result" = ok ]; then
+      ok "token written to the host's ~/.claude/settings.json (env.CLAUDE_CODE_OAUTH_TOKEN, 0600) and accepted"
+      # Only a token the host has just used goes into the Keychain.
+      if [ "$reuse" = 1 ] && [ "$source" != keychain ]; then
+        if keychain_store_token "$token"; then
+          ok "token stored in the macOS Keychain ($DEVHOST_CLAUDE_KEYCHAIN_SERVICE)"
+        else
+          warn "could not store the token in the macOS Keychain"
+        fi
+      fi
+    else
+      fail "the host still cannot use the token"
+    fi
+    token=""
+  fi
+  state=$(claude_state)
+  logged=${state%% *}
+  method=${state#* }
+  if [ "$logged" = yes ]; then
+    ok "claude auth status: loggedIn true, authMethod $method"
+    [ "${result:-ok}" = ok ] || return 1
+    return 0
+  fi
+  fail "claude auth status: loggedIn ${logged:-unknown}"
+  return 1
+}
+
+codex_logged_in() {
+  # shellcheck disable=SC2016 # expanded by the remote shell
+  rsh 'CODEX_HOME="$HOME/.codex" "$HOME/.local/bin/codex" login status >/dev/null 2>&1' </dev/null
+}
+
+login_codex() {
+  local status line
+  local forwards=()
+  step "2. Codex (ChatGPT sign-in in ~/.codex; ~/.codex-t3 shares it)"
+  # shellcheck disable=SC2016 # expanded by the remote shell
+  if ! rsh 'test -x "$HOME/.local/bin/codex"' </dev/null; then
+    fail "codex is not installed on the host (run devhost setup first)"
+    return 1
+  fi
+  if codex_logged_in; then
+    ok "~/.codex already signed in"
+  else
+    if local_port_busy 1455; then
+      fail "local port 1455 is busy (another codex login or app?). Close it and rerun: the OAuth redirect needs 127.0.0.1:1455 on this laptop."
+      return 1
+    fi
+    forwards=(-o ExitOnForwardFailure=yes -o ControlPath=none -L 1455:127.0.0.1:1455)
+    if local_port_busy 1457; then
+      warn "local port 1457 is busy; forwarding only 1455"
+    else
+      forwards+=(-L 1457:127.0.0.1:1457)
+    fi
+    info "running codex login on the host; sign in in the browser, the redirect comes back through the ssh tunnel"
+    # shellcheck disable=SC2016 # expanded by the remote shell
+    interactive_login 'https://auth\.openai\.com/' "${forwards[@]}" -- \
+      'CODEX_HOME="$HOME/.codex"; export CODEX_HOME; exec "$HOME/.local/bin/codex" login -c '\''cli_auth_credentials_store="file"'\'
+    status=$?
+    [ "$status" = 0 ] || warn "codex login exited with status $status"
+    if ! codex_logged_in; then
+      fail "~/.codex is still not signed in"
+      return 1
+    fi
+    ok "~/.codex signed in"
+  fi
+  line=$(helper codex-t3-link </dev/null 2>/dev/null | tail -n 1)
+  case "$line" in
+    "link created") ok "~/.codex-t3/auth.json -> ../.codex/auth.json (created)" ;;
+    "link kept") ok "~/.codex-t3/auth.json -> ../.codex/auth.json" ;;
+    "file kept") warn "~/.codex-t3/auth.json is a real file (separate login); left as is" ;;
+    "other-link kept") warn "~/.codex-t3/auth.json points elsewhere; left as is" ;;
+    *) warn "could not check ~/.codex-t3/auth.json (${line:-no answer})" ;;
+  esac
+  local all_ok=0 label value
+  while IFS=' ' read -r label value; do
+    case "$label" in
+      "~/.codex" | "~/.codex-t3")
+        if [ "$value" = yes ]; then ok "codex login status ($label): signed in"; else fail "codex login status ($label): $value"; all_ok=1; fi
+        ;;
+    esac
+  done <<EOF
+$(helper codex-status </dev/null 2>/dev/null)
+EOF
+  return "$all_ok"
+}
+
+agy_t3_logged_in() {
+  [ "$(helper agy-status --instance "$DEVHOST_T3_AGY_INSTANCE" </dev/null 2>/dev/null | sed -n 's/^t3 //p')" = yes ]
+}
+
+agy_cli_state() {
+  helper agy-status --cli --instance "$DEVHOST_T3_AGY_INSTANCE" </dev/null 2>/dev/null | sed -n 's/^cli //p'
+}
+
+t3_agy_key() {
+  if [ "$DEVHOST_T3_AGY_INSTANCE" = antigravity ]; then
+    printf '%s' "$T3_AGY_DEFAULT_KEY"
+  else
+    printf '%s' "$DEVHOST_T3_AGY_INSTANCE" | shasum -a 256 | cut -d ' ' -f 1
+  fi
+}
+
+login_agy() {
+  local cli=$1 key result=0 state
+  step "3. Antigravity (T3's private profile)"
+  # shellcheck disable=SC2016 # expanded by the remote shell
+  if ! rsh 'test -x "$HOME/.local/bin/agy"' </dev/null; then
+    fail "agy is not installed on the host (run devhost setup first)"
+    return 1
+  fi
+  if agy_t3_logged_in; then
+    ok "T3 Antigravity profile already signed in"
+  else
+    key=$(t3_agy_key)
+    case "$key" in *[!0-9a-f]* | '') fail "could not derive the T3 profile directory"; return 1 ;; esac
+    local tmp_key=${key:0:12}
+    info "running agy acp --login with T3's profile; sign in in the browser, then paste the code (or the callback URL) here"
+    # Mirrors T3's own sign-in (antigravityEnvironment + --login in T3 0.1.13):
+    # profile <stateDir>/providers/antigravity/<key>, TMPDIR <stateDir>/antigravity-tmp/<key[:12]>.
+    # shellcheck disable=SC2016 # expanded by the remote shell
+    interactive_login 'https://accounts\.google\.com/' -- 'P="$HOME/.t3/userdata/providers/antigravity/'"$key"'"
+T="$HOME/.t3/userdata/antigravity-tmp/'"$tmp_key"'"
+umask 077
+mkdir -p "$P/antigravity-acp" "$T"
+chmod 700 "$HOME/.t3/userdata" "$P" "$P/antigravity-acp" "$HOME/.t3/userdata/antigravity-tmp" "$T" 2>/dev/null || true
+[ -f "$P/antigravity-acp/settings.json" ] || printf '\''{"auth":{"type":"oauth-personal"}}\n'\'' >"$P/antigravity-acp/settings.json"
+exec env -u DISPLAY -u WAYLAND_DISPLAY -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_APPLICATION_CREDENTIALS \
+  -u GOOGLE_CLOUD_PROJECT -u GOOGLE_CLOUD_LOCATION -u GOOGLE_CLOUD_QUOTA_PROJECT -u GOOGLE_GENAI_USE_VERTEXAI \
+  -u GCLOUD_PROJECT -u CLOUDSDK_CORE_PROJECT -u AGY_ACP_CCPA_PROJECT -u AGY_ACP_ENABLE_OAUTH \
+  GEMINI_HOME="$P" AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true \
+  SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}" TMPDIR="$T" BROWSER=echo \
+  "$HOME/.local/bin/agy" acp --gemini-dir "$P" --app-data-dir antigravity-acp --login' \
+      || warn "agy acp --login exited with an error"
+    if agy_t3_logged_in; then
+      ok "T3 Antigravity profile signed in"
+    else
+      fail "T3 Antigravity profile is still not signed in"
+      result=1
+    fi
+  fi
+  if [ "$cli" = 1 ]; then
+    state=$(agy_cli_state)
+    if [ "$state" = yes ]; then
+      ok "agy CLI profile already signed in"
+    else
+      info "running agy acp --login (CLI profile ~/.gemini); sign in in the browser, then paste the code here"
+      # shellcheck disable=SC2016 # expanded by the remote shell
+      interactive_login 'https://accounts\.google\.com/' -- \
+        'exec env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=echo "$HOME/.local/bin/agy" acp --login' \
+        || warn "agy acp --login exited with an error"
+      state=$(agy_cli_state)
+      if [ "$state" = yes ]; then ok "agy CLI profile signed in"; else fail "agy CLI profile: ${state:-unknown}"; result=1; fi
+    fi
+  fi
+  return "$result"
+}
+
+cmd_login() {
+  local only="claude,codex,agy" reuse=0 full=0 agy_cli=0 item failures=""
+  TARGET=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --only) need_value "$@"; only=$2; shift ;;
+      --reuse-claude-token) reuse=1 ;;
+      --full-claude-login) full=1 ;;
+      --agy-cli) agy_cli=1 ;;
+      --no-open) DEVHOST_NO_OPEN=1 ;;
+      -h | --help) usage_login; exit 0 ;;
+      -*) usage_login >&2; die "unknown option: $1" ;;
+      *) [ -z "$TARGET" ] || die "unexpected argument: $1"; TARGET=$1 ;;
+    esac
+    shift
+  done
+  check_target "$TARGET"
+  [ "$reuse" = 0 ] || [ "$full" = 0 ] || die "--reuse-claude-token and --full-claude-login exclude each other"
+  only=$(printf '%s' "$only" | tr -d '[:space:]' | sed 's/antigravity/agy/g')
+  local old_ifs=$IFS
+  IFS=,
+  for item in $only; do
+    case "$item" in claude | codex | agy) ;; *) IFS=$old_ifs; die "--only takes claude, codex and agy, not '$item'" ;; esac
+  done
+  IFS=$old_ifs
+  if [ ! -t 0 ] || [ ! -t 1 ]; then die "devhost login is interactive; run it in a terminal"; fi
+  [ -r /dev/tty ] || die "devhost login needs /dev/tty"
+  tmp_root  # before any subshell, so the EXIT trap removes everything in it
+
+  check_ssh
+  if in_list claude "$only"; then login_claude "$reuse" "$full" || failures="$failures claude"; fi
+  if in_list codex "$only"; then login_codex || failures="$failures codex"; fi
+  if in_list agy "$only"; then login_agy "$agy_cli" || failures="$failures agy"; fi
+
+  show_status
+  if [ -n "$failures" ]; then
+    printf '\ndevhost login %s: not finished for:%s (rerun; finished sign-ins are skipped)\n' "$TARGET" "$failures" >&2
+    return 1
+  fi
+  printf '\ndevhost login %s: all sign-ins done.\n' "$TARGET"
+  say "In T3 Code, add the host once: Settings -> Environments -> Add environment -> SSH -> $TARGET"
+}
+
+# --- status --------------------------------------------------------------------------------------------
+
+usage_status() {
+  cat <<'EOF'
+Usage: devhost status <ssh-target> [--no-agy-cli]
+
+Non-interactive status table: binaries and versions, proxy unit and
+/v1/models through it, catalog models, Codex default, sign-in state of
+claude / codex (~/.codex, ~/.codex-t3) / agy (T3 profile, CLI), T3
+providerInstances, linger, app-server daemon. Prints no secrets.
+  --no-agy-cli   skip the agy CLI probe (agy usage, slower)
+EOF
+}
+
+show_status() {
+  local extra=${1:-}
+  step "status of $TARGET"
+  if [ -n "$extra" ]; then
+    helper status --provider-id "$DEVHOST_PROVIDER_ID" --proxy-port "$DEVHOST_PROXY_PORT" \
+      --agy-instance "$DEVHOST_T3_AGY_INSTANCE" "$extra" </dev/null
+  else
+    helper status --provider-id "$DEVHOST_PROVIDER_ID" --proxy-port "$DEVHOST_PROXY_PORT" \
+      --agy-instance "$DEVHOST_T3_AGY_INSTANCE" </dev/null
+  fi
+}
+
+cmd_status() {
+  local extra=""
+  TARGET=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-agy-cli) extra=--no-agy-cli ;;
+      -h | --help) usage_status; exit 0 ;;
+      -*) usage_status >&2; die "unknown option: $1" ;;
+      *) [ -z "$TARGET" ] || die "unexpected argument: $1"; TARGET=$1 ;;
+    esac
+    shift
+  done
+  check_target "$TARGET"
+  if ! rssh true </dev/null; then
+    die "cannot reach $TARGET with ssh BatchMode (key auth and a known host key are required)"
+  fi
+  show_status "$extra" || die "status failed on $TARGET (is python3 installed there?)"
+}
+
+# --- main ----------------------------------------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+devhost: turn a Linux dev host into an agent box from this laptop.
+
+Usage:
+  devhost setup  <ssh-target> [--proxy-port N] [--no-daemon] [--no-t3-runtime]
+                 [--codex-default gpuheater|openai] [--upgrade] [--force-key] [--dry-run]
+  devhost login  <ssh-target> [--only claude,codex,agy] [--reuse-claude-token]
+                 [--full-claude-login] [--agy-cli] [--no-open]
+  devhost status <ssh-target>
+  devhost <command> --help
+
+<ssh-target> is anything ssh accepts (user@host or a ~/.ssh/config alias);
+key authentication must work without prompts (BatchMode).
+
+Configuration: environment variables, or KEY=VALUE lines in
+~/.config/devhost/config (DEVHOST_CONFIG overrides the path; the environment wins):
+  DEVHOST_ROUTER_ORIGIN     router origin, https://... (required for setup)
+  DEVHOST_ROUTER_KEY_FILE   laptop file with the router key (~/.config/gpuheater/api-key)
+  DEVHOST_CATALOG_SPEC      models spec (~/.config/devhost/models.spec.json)
+  DEVHOST_PROVIDER_ID       Codex/OpenCode provider id (gpuheater)
+  DEVHOST_PROVIDER_NAME     provider display name (the id)
+  DEVHOST_DEFAULT_MODEL     default model slug (first model in the spec)
+  DEVHOST_PROXY_PORT        host loopback port of the proxy (18100)
+  DEVHOST_OPENCODE_MODELS   comma list for the OpenCode whitelist (all spec models)
+  DEVHOST_CODEX_DEFAULT     gpuheater or openai (gpuheater)
+  DEVHOST_CLAUDE_KEYCHAIN_SERVICE  Keychain item for --reuse-claude-token
+                            (devhost-claude-oauth-token)
+  DEVHOST_NO_OPEN=1         never open the browser
+
+See devhost/README.md for what each step does.
+EOF
+}
+
+main() {
+  local command=${1:-}
+  [ "$#" -eq 0 ] || shift
+  load_config
+  apply_defaults
+  case "$command" in
+    setup) cmd_setup "$@" ;;
+    login) cmd_login "$@" ;;
+    status) cmd_status "$@" ;;
+    -h | --help | help) usage ;;
+    "") usage >&2; exit 2 ;;
+    *) usage >&2; die "unknown command: $command" ;;
+  esac
+}
+
+main "$@"
