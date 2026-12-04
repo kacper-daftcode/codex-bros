@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Per-user LaunchAgent for the Codex gateway proxy.
+  Replace every /absolute/path/to/... placeholder with an absolute path;
+  launchd does not expand ~ or $HOME. Install with mode 0644 in
+  ~/Library/LaunchAgents and load with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.codex-gateway-proxy.plist
+  The log receives one access line per request and helper errors, never
+  headers, bodies, or credentials.
+-->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -7,20 +16,48 @@
   <key>ProgramArguments</key>
   <array>
     <string>/absolute/path/to/python3</string>
-    <string>/absolute/path/to/gateway_proxy.py</string>
+    <string>/absolute/path/to/.codex/gateway_proxy.py</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- Required. With or without a trailing /v1. -->
     <key>GATEWAY_UPSTREAM_ORIGIN</key>
     <string>https://router.example.com</string>
     <key>GATEWAY_AUTH_CONFIG</key>
-    <string>/absolute/path/to/gateway-upstream-auth.json</string>
+    <string>/absolute/path/to/.codex/gateway-upstream-auth.json</string>
+    <key>GATEWAY_PROXY_HOST</key>
+    <string>127.0.0.1</string>
+    <key>GATEWAY_PROXY_PORT</key>
+    <string>18100</string>
+    <key>GATEWAY_READ_TIMEOUT</key>
+    <string>900</string>
+    <key>GATEWAY_CLIENT_TIMEOUT</key>
+    <string>120</string>
+    <key>GATEWAY_MAX_BODY_BYTES</key>
+    <string>268435456</string>
+    <key>GATEWAY_AUTH_TTL_SECONDS</key>
+    <string>300</string>
+    <key>GATEWAY_DEVELOPER_TO_SYSTEM</key>
+    <string>1</string>
+    <key>GATEWAY_ACCESS_LOG</key>
+    <string>1</string>
+    <!-- Optional client key (mode-0600 file, one line). Uncomment to require
+         X-Gateway-Client-Key on every request.
+    <key>GATEWAY_CLIENT_KEY_FILE</key>
+    <string>/absolute/path/to/.codex/gateway-client.key</string>
+    -->
   </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>ThrottleInterval</key>
-  <integer>5</integer>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/absolute/path/to/Library/Logs/codex-gateway-proxy.log</string>
+  <key>StandardErrorPath</key>
+  <string>/absolute/path/to/Library/Logs/codex-gateway-proxy.log</string>
 </dict>
 </plist>

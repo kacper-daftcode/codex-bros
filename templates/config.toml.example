@@ -1,9 +1,33 @@
-model = "kimi-k3.1"
+# Local Codex (signed in with ChatGPT) using a custom model through the
+# loopback gateway proxy. configure_gateway.py custom writes model,
+# model_provider, model_catalog_json (and model_reasoning_effort with --effort)
+# plus base_url, wire_api and requires_openai_auth in the provider table.
+# It does NOT write stream_idle_timeout_ms: add that line by hand (the
+# configurator keeps it on later runs).
+model = "my-model"
 model_provider = "gpuheater"
-model_catalog_json = "/absolute/path/to/models.json"
+model_reasoning_effort = "high"
+# Generate with: python3 src/build_catalog.py --spec <spec.json> --output <this path>
+model_catalog_json = "/absolute/path/to/.codex/model-catalogs/custom.json"
 
 [model_providers.gpuheater]
 name = "My inference gateway"
+# The proxy accepts the origin with or without /v1 upstream; Codex always
+# talks to the loopback proxy, never directly to the inference host.
 base_url = "http://127.0.0.1:18100/v1"
 wire_api = "responses"
+# Keeps the ChatGPT sign-in UI working. Codex sends the ChatGPT token to
+# base_url, so base_url must stay on loopback; the proxy strips it and
+# injects the upstream credential instead.
 requires_openai_auth = true
+# Long reasoning turns can be silent for minutes between SSE events; without
+# this Codex uses its shorter default idle timeout. Add it by hand.
+stream_idle_timeout_ms = 600000
+# Websockets stay disabled: the proxy answers Upgrade requests with 501 and
+# Codex falls back to HTTP streaming.
+#
+# Optional: if the proxy runs with GATEWAY_CLIENT_KEY_FILE, send the same key.
+# Prefer env_http_headers so the key is not stored in this file:
+# env_http_headers = { "X-Gateway-Client-Key" = "CODEX_GATEWAY_CLIENT_KEY" }
+# or, with the key inline (keep this file mode 0600):
+# http_headers = { "X-Gateway-Client-Key" = "<contents of the client key file>" }

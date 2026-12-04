@@ -1,13 +1,56 @@
+# systemd user unit for the Codex gateway proxy.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   install -m 644 codex-gateway-proxy.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now codex-gateway-proxy.service
+# Keep it running without an open login session (headless hosts):
+#   sudo loginctl enable-linger "$USER"
+# Logs (one access line per request; never headers, bodies or credentials):
+#   journalctl --user -u codex-gateway-proxy.service -f
+#
+# %h expands to the user's home directory. ExecStart needs Python 3.11+.
+
 [Unit]
 Description=Codex dual-auth gateway proxy
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
+# Required. With or without a trailing /v1.
 Environment=GATEWAY_UPSTREAM_ORIGIN=https://router.example.com
+# Helper config, e.g. templates/upstream-auth.file.example.json pointing at a
+# mode-0600 token file such as %h/.codex/gateway-upstream.token.
 Environment=GATEWAY_AUTH_CONFIG=%h/.codex/gateway-upstream-auth.json
+Environment=GATEWAY_PROXY_HOST=127.0.0.1
+Environment=GATEWAY_PROXY_PORT=18100
+Environment=GATEWAY_READ_TIMEOUT=900
+Environment=GATEWAY_CLIENT_TIMEOUT=120
+Environment=GATEWAY_MAX_BODY_BYTES=268435456
+Environment=GATEWAY_AUTH_TTL_SECONDS=300
+Environment=GATEWAY_DEVELOPER_TO_SYSTEM=1
+Environment=GATEWAY_ACCESS_LOG=1
+# Optional: require X-Gateway-Client-Key (mode-0600 file, one line).
+#Environment=GATEWAY_CLIENT_KEY_FILE=%h/.codex/gateway-client.key
 ExecStart=/usr/bin/python3 %h/.codex/gateway_proxy.py
-Restart=always
+Restart=on-failure
 RestartSec=5
+UMask=0077
+
+# Hardening. The proxy writes nothing to disk, so the whole file system,
+# including home, is read-only to it. ProtectHome=read-only (not yes/tmpfs)
+# keeps the credential helper able to read its token file under %h. If your
+# helper must write under home (for example a token cache), add
+#   ReadWritePaths=%h/.codex
+# These options need unprivileged user namespaces in user units; if the
+# service fails with status=218/CAPABILITIES or 226/NAMESPACE, remove the
+# Protect*/PrivateTmp lines and keep NoNewPrivileges.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
 
 [Install]
 WantedBy=default.target

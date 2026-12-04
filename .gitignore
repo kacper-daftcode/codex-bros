@@ -4,6 +4,24 @@ __pycache__/
 .env
 .venv/
 dist/
+
+# Local settings and state (may contain hostnames or paths)
 local-backups/
 gateway-settings.json
 gateway-settings.env
+gateway-previous.json
+gateway-upstream-auth.json
+config.toml
+config.toml.bak-*
+*.bak-*
+
+# Credentials
+*.token
+*.key
+*.pem
+gateway-upstream.token
+gateway-client.key
+
+# Generated catalogs and local specs
+model-catalogs/
+*.spec.json

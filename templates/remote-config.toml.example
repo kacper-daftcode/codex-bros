@@ -1,16 +1,21 @@
-model = "kimi-k3.1"
+# Remote (headless) Codex using a custom model through the gateway proxy
+# running on the same host. Paths must be absolute paths under the remote
+# user's home, not the laptop's paths.
+model = "my-model"
 model_provider = "gpuheater"
 model_reasoning_effort = "high"
-model_catalog_json = "/absolute/remote/home/.codex/model-catalogs/models.json"
+model_catalog_json = "/absolute/remote/home/.codex/model-catalogs/custom.json"
 
 [model_providers.gpuheater]
 name = "My remote inference gateway"
 base_url = "http://127.0.0.1:18100/v1"
 wire_api = "responses"
+# No ChatGPT sign-in on the remote host, and no [model_providers.<id>.auth]
+# block: the proxy injects the upstream credential from its own helper
+# (GATEWAY_AUTH_CONFIG), so Codex never holds or sends a real token here.
 requires_openai_auth = false
-
-[model_providers.gpuheater.auth]
-command = "/usr/bin/cat"
-args = ["/absolute/remote/home/.codex/gateway-upstream.token"]
-timeout_ms = 30000
-refresh_interval_ms = 0
+stream_idle_timeout_ms = 600000
+#
+# Optional: if the proxy runs with GATEWAY_CLIENT_KEY_FILE, send the same key.
+# env_http_headers = { "X-Gateway-Client-Key" = "CODEX_GATEWAY_CLIENT_KEY" }
+# http_headers = { "X-Gateway-Client-Key" = "<contents of the client key file>" }
